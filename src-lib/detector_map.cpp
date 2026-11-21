@@ -8,7 +8,11 @@ namespace
 	/* ********************* */
 	/* PROBABILITY STRUCTURE */
 	/* ********************* */
-	/// BoxProbability is used to match probabilities to ground truth.  This happens in the "analysis" thread.
+	/** BoxProbability is used to match probabilities to ground truth.  This happens in the "analysis" thread (stage 3).
+	 *
+	 * One instance is created for every (prediction, class) pair whose probability is greater than zero, so a single
+	 * detection box may produce several of these (one per class).
+	 */
 	struct BoxProbability
 	{
 		Darknet::Box bb				= {0.0f, 0.0f, 0.0f, 0.0f}; ///< bounding box
@@ -21,17 +25,19 @@ namespace
 	/* ******************* */
 	/* WORK UNIT STRUCTURE */
 	/* ******************* */
-	// A single unit of work ("image") to be performed by the loading thread, prediction thread, and analysis thread.
+	/** A single unit of work ("image") which travels through all 3 pipeline stages: loading thread, prediction thread,
+	 * and analysis thread.  Each stage fills in its own fields and then hands the unit to the next stage.
+	 */
 	struct WorkUnit
 	{
-		// image resized to the network dimensions
+		// [stage 1: loading] image resized to the network dimensions; freed by stage 2 once copied into the batch input
 		Darknet::Image img = {0};
 
-		// results of calling Darknet's predict()
+		// [stage 2: prediction] results of calling Darknet's predict(); freed by stage 3
 		Darknet::Detection * predictions = nullptr;
 		int number_of_predictions = 0;
 
-		// results read from .txt annotation file
+		// [stage 3: analysis] results read from .txt annotation file; allocated and freed by stage 3
 		box_label * ground_truth_labels = nullptr;
 		int number_of_ground_truth_labels = 0;
 	};
@@ -89,7 +95,7 @@ namespace
 		size_t total_number_of_validation_images = 0;
 
 		/// Note the maximum work queue size, where all loading threads fill up a single work queue.  @see @ref max_work_queue_size
-		const size_t number_of_loading_threads_to_start = std::clamp(std::thread::hardware_concurrency() / 3, 1U, 3U);
+		const size_t number_of_loading_threads_to_start = std::clamp(std::thread::hardware_concurrency() / 2, 2U, 6U);
 
 		/** This is the total number of images loaded into the work queue waiting to be processed.  The larger the number,
 		 * the more RAM is needed (mostly to store the images).  @see @ref number_of_loading_threads_to_start
@@ -117,6 +123,15 @@ namespace
 
 		/// Must lock prior to modifying the STL container @ref work_ready_for_predictions.
 		std::mutex work_ready_for_predictions_mutex;
+
+		/// Signalled by the loading threads when new work is queued, so the prediction thread wakes immediately instead of polling.
+		std::condition_variable work_ready_for_predictions_cv;
+
+		/// Signalled by the prediction thread when it has taken the queued work, so loading threads wake immediately instead of polling.
+		std::condition_variable room_in_prediction_queue_cv;
+
+		/// Signalled by the prediction thread when new work is queued for the calculations thread.
+		std::condition_variable work_ready_for_calculations_cv;
 
 		/// Must lock prior to modifying the STL container @ref work_ready_for_calculations.
 		std::mutex work_ready_for_calculations_mutex;
@@ -154,8 +169,15 @@ namespace
 	/* LOAD LOAD LOAD LOAD LOAD */
 	/* ************************ */
 
-	/** Load images.  Try and do the least amount of work possible here since the loading threads are important to
-	 * keeping the prediction thread fed.  @note This is called on a secondary thread!
+	/** STAGE 1 of 3: Load images.  Try and do the least amount of work possible here since the loading threads are
+	 * important to keeping the prediction thread fed.  @note This is called on a secondary thread!
+	 *
+	 * Each loading thread owns its own list of filenames (`validation_image_filenames[loading_thread_id]`).  For every file:
+	 *	-# if the prediction queue is full, back off (and adapt the pause lengths) until there is room;
+	 *	-# load the image and resize it to the network dimensions;
+	 *	-# lock `work_ready_for_predictions_mutex` and commit the resulting WorkUnit to `work_ready_for_predictions`.
+	 *
+	 * Output (hand-off to stage 2): `WorkUnit::img` is filled in; all other fields are still empty.
 	 */
 	void detector_map_loading_thread(const size_t loading_thread_id, SharedInfo & shared_info)
 	{
@@ -179,21 +201,13 @@ namespace
 
 			for (auto iter = shared_info.validation_image_filenames[loading_thread_id].begin(); iter != shared_info.validation_image_filenames[loading_thread_id].end() and cfg_and_state.must_immediately_exit == false and shared_info.done == false; iter ++)
 			{
-				if (shared_info.work_ready_for_predictions.size() >= shared_info.max_work_queue_size)
+				// Back-pressure: if the prediction thread cannot keep up, block (no polling) until the queue has drained.
 				{
-					// increase the length of time we pause since images are loading faster than we can process them
-					shared_info.length_of_loading_pause_in_milliseconds = std::clamp(shared_info.length_of_loading_pause_in_milliseconds * 2, 5, shared_info.max_sleep_time_in_milliseconds);
-					// decrease the length of time the prediction thread sleeps
-					shared_info.length_of_prediction_pause_in_milliseconds = std::clamp(shared_info.length_of_prediction_pause_in_milliseconds / 2, 5, shared_info.max_sleep_time_in_milliseconds);
-
-					if (cfg_and_state.is_trace)
-					{
-						*cfg_and_state.output << "=> pause image loading for " << shared_info.length_of_loading_pause_in_milliseconds << " milliseconds since map already contains " << shared_info.work_ready_for_predictions.size() << " items" << std::endl;
-					}
-					while (shared_info.work_ready_for_predictions.size() >= shared_info.max_work_queue_size and cfg_and_state.must_immediately_exit == false)
+					std::unique_lock lock(shared_info.work_ready_for_predictions_mutex);
+					while (shared_info.work_ready_for_predictions.size() >= shared_info.max_work_queue_size and cfg_and_state.must_immediately_exit == false and shared_info.done == false)
 					{
 						shared_info.count_loading_paused ++;
-						std::this_thread::sleep_for(std::chrono::milliseconds(shared_info.length_of_loading_pause_in_milliseconds));
+						shared_info.room_in_prediction_queue_cv.wait_for(lock, std::chrono::milliseconds(100));
 					}
 				}
 
@@ -208,8 +222,12 @@ namespace
 				WorkUnit work;
 				work.img = Darknet::load_image(iter->c_str(), w, h, c);
 
-				std::lock_guard lock(shared_info.work_ready_for_predictions_mutex);
-				shared_info.work_ready_for_predictions[*iter] = work;
+				// COMMIT to stage 2: from this point on the prediction thread owns this work unit.  (The lock is released at the end of the loop iteration.)
+				{
+					std::lock_guard lock(shared_info.work_ready_for_predictions_mutex);
+					shared_info.work_ready_for_predictions[*iter] = work;
+				}
+				shared_info.work_ready_for_predictions_cv.notify_one();
 			}
 
 			cfg_and_state.del_thread_name();
@@ -228,7 +246,6 @@ namespace
 	/* PREDICT PREDICT PREDICT PREDICT PREDICT */
 	/* *************************************** */
 
-	/// Get Darknet predictions for each image.  @note This is called on a secondary thread!
 	void detector_map_prediction_thread(SharedInfo & shared_info)
 	{
 		TAT(TATPARMS);
@@ -244,22 +261,16 @@ namespace
 			{
 				if (work_to_do.empty())
 				{
+					std::unique_lock lock(shared_info.work_ready_for_predictions_mutex);
 					if (shared_info.work_ready_for_predictions.empty())
 					{
-						// loading is too slow, try and make it more responsive
-						shared_info.length_of_loading_pause_in_milliseconds = std::clamp(shared_info.length_of_loading_pause_in_milliseconds / 2, 5, shared_info.max_sleep_time_in_milliseconds);
-						// at the same time, increase the length of prediction pauses
-						shared_info.length_of_prediction_pause_in_milliseconds = std::clamp(shared_info.length_of_prediction_pause_in_milliseconds * 2, 5, shared_info.max_sleep_time_in_milliseconds);
-
-						if (cfg_and_state.is_trace)
-						{
-							*cfg_and_state.output << "=> prediction thread is starved, pausing for " << shared_info.length_of_prediction_pause_in_milliseconds << " milliseconds" << std::endl;
-						}
-
 						shared_info.count_predict_starved ++;
-						std::this_thread::sleep_for(std::chrono::milliseconds(shared_info.length_of_prediction_pause_in_milliseconds));
-
-						continue;
+						// sleep until a loading thread hands us work (or we need to exit)
+						shared_info.work_ready_for_predictions_cv.wait_for(lock, std::chrono::milliseconds(50), [&]{ return shared_info.work_ready_for_predictions.empty() == false or shared_info.done or cfg_and_state.must_immediately_exit; });
+						if (shared_info.work_ready_for_predictions.empty())
+						{
+							continue;
+						}
 					}
 
 					if (cfg_and_state.is_trace)
@@ -267,57 +278,81 @@ namespace
 						*cfg_and_state.output << "=> swapping in " << shared_info.work_ready_for_predictions.size() << " new work units for predictions thread" << std::endl;
 					}
 
-					std::lock_guard lock(shared_info.work_ready_for_predictions_mutex);
 					shared_info.work_ready_for_predictions.swap(work_to_do);
 					shared_info.count_predict_internal = work_to_do.size();
+					lock.unlock();
+					shared_info.room_in_prediction_queue_cv.notify_all();
 				}
 
-				// the image prediction work starts here!
+				// the image prediction work starts here!  Images are sent through the network in batches of net.batch.
+				// The batch buffers are re-created for every pass over work_to_do; `pending` remembers which work units
+				// (map iterators) are in the batch, and `sizes` remembers their original size (needed for letterbox boxes).
 
-				for (auto & [fn, work] : work_to_do)
+				const size_t batch_size		= std::max(1, shared_info.net.batch);
+				const size_t image_floats	= static_cast<size_t>(shared_info.net.w) * shared_info.net.h * shared_info.net.c;
+				std::vector<float> batch_input(batch_size * image_floats, 0.0f);
+				std::vector<std::map<std::string, WorkUnit>::iterator> pending;
+				std::vector<std::pair<int, int>> sizes; // original image sizes
+
+				for (auto it = work_to_do.begin(); it != work_to_do.end(); ++it)
 				{
 					if (cfg_and_state.must_immediately_exit)
 					{
 						break;
 					}
 
-					shared_info.count_predict_performed ++;
-					if (cfg_and_state.is_trace)
+					WorkUnit & img_work = it->second;
+					std::copy(img_work.img.data, img_work.img.data + image_floats, batch_input.begin() + pending.size() * image_floats);
+					sizes.emplace_back(img_work.img.w, img_work.img.h);
+					Darknet::free_image(img_work.img);
+					pending.push_back(it);
+
+					if (pending.size() < batch_size and std::next(it) != work_to_do.end())
 					{
-						*cfg_and_state.output << "-> " << shared_info.count_predict_performed << ": predicting with " << fn << std::endl;
+						continue; // keep filling the batch
 					}
 
-					network_predict(shared_info.net, work.img.data);
-					const int image_width	= work.img.w;
-					const int image_height	= work.img.h;
-					Darknet::free_image(work.img);
+					// the batch is complete (or this is the final partial batch), so run the network once for all images in it
+					network_predict(shared_info.net, batch_input.data());
 
-					const float hierarchy_threshold = 0.5f;
-					if (shared_info.net.letter_box == LETTERBOX_DATA) /// @todo we should eventually get rid of letterbox
+					// convert the raw network output into detections, one image (batch slot) at a time
+					for (size_t slot = 0; slot < pending.size(); slot ++)
 					{
-						work.predictions = get_network_boxes(&shared_info.net, image_width, image_height, shared_info.detection_threshold, hierarchy_threshold, 0, 1, &work.number_of_predictions, shared_info.net.letter_box);
-					}
-					else
-					{
-						work.predictions = get_network_boxes(&shared_info.net, 1, 1, shared_info.detection_threshold, hierarchy_threshold, 0, 0, &work.number_of_predictions, shared_info.net.letter_box);
-					}
+						const std::string & fn	= pending[slot]->first;
+						WorkUnit & work			= pending[slot]->second;
+						const auto [image_width, image_height] = sizes[slot];
+						const int batch_index	= slot;
 
-					if (shared_info.nms)
-					{
-						if (shared_info.output_layer.nms_kind == DEFAULT_NMS)
+						shared_info.count_predict_performed ++;
+						if (cfg_and_state.is_trace)
 						{
-							do_nms_sort(work.predictions, work.number_of_predictions, shared_info.output_layer.classes, shared_info.nms);
+							*cfg_and_state.output << "-> " << shared_info.count_predict_performed << ": predicting with " << fn << std::endl;
+						}
+
+						const float hierarchy_threshold = 0.5f;
+						work.predictions = make_network_boxes_batch(&shared_info.net, shared_info.detection_threshold, &work.number_of_predictions, batch_index);
+						if (shared_info.net.letter_box == LETTERBOX_DATA) /// @todo we should eventually get rid of letterbox
+						{
+							fill_network_boxes_batch(&shared_info.net, image_width, image_height, shared_info.detection_threshold, hierarchy_threshold, 0, 1, work.predictions, shared_info.net.letter_box, batch_index);
 						}
 						else
 						{
-							// normal codepath is here
-							diounms_sort(work.predictions, work.number_of_predictions, shared_info.output_layer.classes, shared_info.nms, shared_info.output_layer.nms_kind, shared_info.output_layer.beta_nms);
+							fill_network_boxes_batch(&shared_info.net, 1, 1, shared_info.detection_threshold, hierarchy_threshold, 0, 0, work.predictions, shared_info.net.letter_box, batch_index);
 						}
-					}
 
-					std::lock_guard lock(shared_info.work_ready_for_calculations_mutex);
-					shared_info.work_ready_for_calculations[fn] = work;
-					shared_info.count_predict_internal --;
+						// NMS is done by the calculations thread so the GPU is not left idle while we sort boxes.
+
+						// COMMIT to stage 3: from this point on the calculations thread owns this work unit.
+						{
+							std::lock_guard lock(shared_info.work_ready_for_calculations_mutex);
+							shared_info.work_ready_for_calculations[fn] = work;
+						}
+						shared_info.count_predict_internal --;
+					}
+					shared_info.work_ready_for_calculations_cv.notify_one();
+
+					pending.clear();
+					sizes.clear();
 				}
 				work_to_do.clear();
 				shared_info.count_predict_internal = 0;
@@ -339,7 +374,6 @@ namespace
 	/* ANALYSIS ANALYSIS ANALYSIS ANALYSIS ANALYSIS */
 	/* ******************************************** */
 
-	/// Run mAP calculations for each image.  Ground truth annotations are also loaded here to reduce the tasks done by the image loading thread.  @note This is called on a secondary thread!
 	void detector_map_calculations_thread(SharedInfo & shared_info)
 	{
 		TAT(TATPARMS);
@@ -355,24 +389,21 @@ namespace
 			{
 				if (work_to_do.empty())
 				{
+					std::unique_lock lock(shared_info.work_ready_for_calculations_mutex);
 					if (shared_info.work_ready_for_calculations.empty())
 					{
 						shared_info.count_analyze_starved ++;
-
-						const int time_to_pause_in_milliseconds = std::max(shared_info.length_of_loading_pause_in_milliseconds, shared_info.length_of_prediction_pause_in_milliseconds);
-						if (cfg_and_state.is_trace)
+						shared_info.work_ready_for_calculations_cv.wait_for(lock, std::chrono::milliseconds(50), [&]{ return shared_info.work_ready_for_calculations.empty() == false or shared_info.done or cfg_and_state.must_immediately_exit; });
+						if (shared_info.work_ready_for_calculations.empty())
 						{
-							*cfg_and_state.output << "=> calculation thread is starved, pausing for " << time_to_pause_in_milliseconds << " milliseconds" << std::endl;
+							continue;
 						}
-						std::this_thread::sleep_for(std::chrono::milliseconds(time_to_pause_in_milliseconds));
-						continue;
 					}
 
 					if (cfg_and_state.is_trace)
 					{
 						*cfg_and_state.output << "=> swapping in " << shared_info.work_ready_for_calculations.size() << " new work units for calculations thread" << std::endl;
 					}
-					std::lock_guard lock(shared_info.work_ready_for_calculations_mutex);
 					shared_info.work_ready_for_calculations.swap(work_to_do);
 					shared_info.count_analyze_internal = work_to_do.size();
 				}
@@ -384,13 +415,28 @@ namespace
 						break;
 					}
 
+					// NMS was deferred from the prediction thread (it only touches this work unit's detections)
+					if (shared_info.nms)
+					{
+						if (shared_info.output_layer.nms_kind == DEFAULT_NMS)
+						{
+							do_nms_sort(work.predictions, work.number_of_predictions, shared_info.output_layer.classes, shared_info.nms);
+						}
+						else
+						{
+							// normal codepath is here
+							diounms_sort(work.predictions, work.number_of_predictions, shared_info.output_layer.classes, shared_info.nms, shared_info.output_layer.nms_kind, shared_info.output_layer.beta_nms);
+						}
+					}
+
+
 					shared_info.count_analyze_performed ++;
 					if (cfg_and_state.is_trace)
 					{
 						*cfg_and_state.output << "-> " << shared_info.count_analyze_performed << ": performing calculations with " << fn << std::endl;
 					}
 
-					// load the ground truth annotations for this image
+					// (3a) load the ground truth annotations for this image
 					const auto ground_truth_fn = std::filesystem::path(fn).replace_extension(".txt");
 					work.ground_truth_labels = read_boxes(ground_truth_fn.string().c_str(), &work.number_of_ground_truth_labels);
 					if (cfg_and_state.is_trace)
@@ -411,7 +457,7 @@ namespace
 
 					const size_t checkpoint_box_probabilities = shared_info.box_probabilities.size();
 
-					// go through all the predictions in this image, and try to match each one to a ground truth
+					// (3b) go through all the predictions in this image, and try to match each one to a ground truth
 					for (size_t idx = 0; idx < work.number_of_predictions and cfg_and_state.must_immediately_exit == false; idx ++)
 					{
 						const auto & prediction = work.predictions[idx];
@@ -506,6 +552,7 @@ namespace
 						}
 					}
 
+					// (3c) done with this image; ground truth indexes for the next image start after this image's labels
 					shared_info.unique_truth_count += work.number_of_ground_truth_labels;
 					free(work.ground_truth_labels);
 					work.ground_truth_labels = nullptr;
@@ -540,7 +587,15 @@ float validate_detector_map(const char * datacfg, const char * cfgfile, const ch
 {
 	TAT(TATPARMS);
 
-	/* This function is called in 2 situations:
+	/* The overall flow of this function is:
+	 *
+	 *		1) load (or re-use) the network and read the list of validation images
+	 *		2) start the loading, prediction, and analysis threads
+	 *		3) monitor progress and print stats until all stages have processed every image (or stalled / been cancelled)
+	 *		4) join the threads, sort all predictions by probability, and build the precision/recall data for each class
+	 *		5) calculate AP for each class, average it into mAP, and print the results
+	 *
+	 * This function is called in 2 situations:
 	 *
 	 *		1) During training every once in a while to calculate mAP%
 	 *
@@ -555,6 +610,10 @@ float validate_detector_map(const char * datacfg, const char * cfgfile, const ch
 
 	SharedInfo shared_info;
 
+	/* ***************************************************** */
+	/* STEP 1: LOAD THE NETWORK AND LIST OF VALIDATION IMAGES */
+	/* ***************************************************** */
+
 	// load the network, or re-use the network already loaded
 	list * options = read_data_cfg(datacfg);
 	std::string validation_filename = option_find_str(options, "valid", nullptr);
@@ -567,7 +626,7 @@ float validate_detector_map(const char * datacfg, const char * cfgfile, const ch
 	}
 	else
 	{
-		shared_info.net = parse_network_cfg_custom(cfgfile, 1, 1); // set batch=1
+		shared_info.net = parse_network_cfg_custom(cfgfile, 4, 1); // set batch=4
 		if (weightfile)
 		{
 			load_weights(&shared_info.net, weightfile);
@@ -578,6 +637,8 @@ float validate_detector_map(const char * datacfg, const char * cfgfile, const ch
 	}
 	free_list_contents_kvp(options);
 	free_list(options);
+
+	shared_info.net.subdivisions = 1;
 
 	// split the validation images into multiple sets, where each one will be given to a different thread to load from disk
 	shared_info.validation_image_filenames.resize(shared_info.number_of_loading_threads_to_start);
@@ -678,6 +739,11 @@ float validate_detector_map(const char * datacfg, const char * cfgfile, const ch
 	/* ******************************* */
 	/* WAIT UNTIL ALL THREADS ARE DONE */
 	/* ******************************* */
+
+	/* The main thread is only a monitor.  Every 750 milliseconds it checks the 3 stage counters (load / predict / analyze),
+	 * sets `done` once all 3 have reached the total number of images, detects stalls (no progress for ~12 seconds), and
+	 * prints a progress line.  Setting `done` also tells any remaining worker thread to exit.
+	 */
 
 	size_t no_change_detected		= 0;
 	size_t previous_count_analyze	= 0;
@@ -780,6 +846,14 @@ float validate_detector_map(const char * datacfg, const char * cfgfile, const ch
 	/* THREADS ARE DONE, PRINT THE RESULTS */
 	/* *********************************** */
 
+	/* From here on everything is single-threaded.  Steps:
+	 *		a) finish the diagnostic averages (avg IoU at the conf threshold)
+	 *		b) sort all BoxProbability entries from high to low probability
+	 *		c) walk the sorted list ("rank"), accumulating TP/FP per class to produce the precision/recall curve
+	 *		d) per class, integrate the curve into AP (area-under-curve, or N-point sampling when map_points != 0)
+	 *		e) mAP = average of the per-class AP values
+	 */
+
 	if ((shared_info.tp_for_thresh + shared_info.fp_for_thresh) > 0)
 	{
 		shared_info.avg_iou /= (shared_info.tp_for_thresh + shared_info.fp_for_thresh);
@@ -833,7 +907,11 @@ float validate_detector_map(const char * datacfg, const char * cfgfile, const ch
 
 	int *truth_flags = (int*)xcalloc(std::max(1, shared_info.unique_truth_count), sizeof(int));
 
-	// Accumulate PR for each rank
+	/* Accumulate PR for each rank.  Predictions are visited from highest to lowest probability.  The first prediction to
+	 * claim a given ground truth is a TP; any later prediction matching an already-claimed ground truth (`truth_flags`)
+	 * is a duplicate and counts as a FP, as does any prediction which matched nothing.  Each rank starts from a copy of the
+	 * previous rank's cumulative counts so `pr[class][rank]` is the cumulative TP/FP/FN at that probability cut-off.
+	 */
 	for (int rank = 0; rank < shared_info.box_probabilities.size() and cfg_and_state.must_immediately_exit == false; ++rank)
 	{
 		if (rank % 100 == 0)

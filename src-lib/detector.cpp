@@ -226,7 +226,8 @@ void train_detector_internal(const bool break_after_burn_in, std::string & multi
 
 		cuda_set_device(gpus[0]);
 		*cfg_and_state.output << "Prepare additional network for mAP calculation..." << std::endl;
-		net_map = parse_network_cfg_custom(cfgfile, 1, 1);
+		net_map = parse_network_cfg_custom(cfgfile, 4, 1); // batch=4, subdivisions=1
+		net_map.subdivisions = 1;
 		net_map.benchmark_layers = benchmark_layers;
 
 		// Apple validation copies values into its own buffers, so keep those allocations.
@@ -310,6 +311,12 @@ void train_detector_internal(const bool break_after_burn_in, std::string & multi
 	if (calc_map)
 	{
 		net_map.details->class_names = net.details->class_names;
+
+		// net_map shares the training layers' buffers (see copy_weights_net()), which only hold net.batch images
+		if (net_map.batch > net.batch)
+		{
+			set_batch_network(&net_map, net.batch);
+		}
 	}
 
 	const int actual_batch_size = net.batch * net.subdivisions;
