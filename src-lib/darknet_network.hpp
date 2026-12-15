@@ -187,6 +187,7 @@ namespace Darknet
 			 * @since 2026-10-14
 			 */
 			TrainingState * training_state;
+			bool has_layer_streams = false;
 #endif
 	};
 

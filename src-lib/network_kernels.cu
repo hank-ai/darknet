@@ -1014,6 +1014,7 @@ float *network_predict_gpu(Darknet::Network & net, float *input)
 			cudaStream_t stream0 = switch_stream(0);
 			CHECK_CUDA(cudaStreamEndCapture(stream0, &graph));
 			CHECK_CUDA(cudaGraphInstantiate(&instance, graph, NULL, NULL, 0));
+			CHECK_CUDA(cudaGraphLaunch(instance, stream0));
 			(*net.cuda_graph_ready) = 1;
 			*cfg_and_state.output << "Graph is captured..." << std::endl;
 			CHECK_CUDA(cudaDeviceSynchronize());

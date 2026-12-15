@@ -322,7 +322,7 @@ void create_convolutional_cudnn_tensors(Darknet::Layer *l)
 }
 
 
-void cudnn_convolutional_setup(Darknet::Layer *l, int cudnn_preference, size_t workspace_size_specify)
+void cudnn_convolutional_setup(Darknet::Layer *l, int cudnn_preference, size_t workspace_size_specify, const Darknet::Network * net)
 {
 	TAT(TATPARMS);
 
@@ -346,7 +346,8 @@ void cudnn_convolutional_setup(Darknet::Layer *l, int cudnn_preference, size_t w
 	if (l->stride_x < 1) l->stride_x = 1;
 	if (l->stride_y < 1) l->stride_y = 1;
 	CHECK_CUDNN(cudnnSetConvolutionGroupCount(l->convDesc, l->groups));
-	CHECK_CUDNN(cudnnSetConvolutionMathType(l->convDesc, CUDNN_TENSOR_OP_MATH));
+	constexpr auto math_type = CUDNN_TENSOR_OP_MATH;
+	CHECK_CUDNN(cudnnSetConvolutionMathType(l->convDesc, math_type));
 #if ((CUDNN_MAJOR*10 + CUDNN_MINOR) >= 72)   // cuDNN >= 7.2
 	//CHECK_CUDNN(cudnnSetConvolutionMathType(l->convDesc, CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION)); // reduces the speed of regular and group convolution
 #endif
@@ -394,8 +395,15 @@ void cudnn_convolutional_setup(Darknet::Layer *l, int cudnn_preference, size_t w
 	CHECK_CUDNN(cudnnSetConvolution2dDescriptor(l->convDesc, l->pad * l->dilation, l->pad * l->dilation, l->stride_y, l->stride_x, l->dilation, l->dilation, CUDNN_CROSS_CORRELATION));    // cudnn 5.1
 #endif
 
-	const bool is_training	= (cfg_and_state.command == "detector" and cfg_and_state.function == "train");
-	const bool is_map		= (cfg_and_state.command == "detector" and cfg_and_state.function == "map");
+	if (net and l->train and net->optimized_memory >= 2 and cudnn_preference == cudnn_fastest)
+	{
+		cudnn_preference = cudnn_specify;
+		workspace_size_specify = net->workspace_size_limit;
+	}
+
+	const bool training_or_map = cfg_and_state.command == "detector" and
+		(cfg_and_state.function == "train" or cfg_and_state.function == "map");
+	l->fw_algo16 = training_or_map ? CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM : CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
 
 #if CUDNN_MAJOR >= 8
 
@@ -405,138 +413,97 @@ void cudnn_convolutional_setup(Darknet::Layer *l, int cudnn_preference, size_t w
 	}
 
 	size_t free_memory, total_memory;
-	int requested_algo_count = 0, returned_algo_count = 0;
-	int found_conv_algorithm = 0;
-	float min_time = 1000000;   // 1000 sec
-
-	// FWD
-	cudnnConvolutionFwdAlgoPerf_t conv_fwd_results[100];
-	CHECK_CUDNN(cudnnGetConvolutionForwardAlgorithmMaxCount(cudnn_handle(), &requested_algo_count));
-
-	CHECK_CUDNN(cudnnGetConvolutionForwardAlgorithm_v7(cudnn_handle(),
-		l->srcTensorDesc,
-		l->weightDesc,
-		l->convDesc,
-		l->dstTensorDesc,
-		requested_algo_count, // (cudnnConvolutionFwdPreference_t)forward_algo,
-		&returned_algo_count, // workspace_size_specify,
-		conv_fwd_results));
-
 	CHECK_CUDA(cudaMemGetInfo(&free_memory, &total_memory));
-//	*cfg_and_state.output << "CUDA memory: free=" << size_to_IEC_string(free_memory) << " total=" << size_to_IEC_string(total_memory) << std::endl;
+	const auto handle = cudnn_handle();
+	int requested_algo_count = 0, returned_algo_count = 0;
+	CHECK_CUDNN(cudnnGetConvolutionForwardAlgorithmMaxCount(handle, &requested_algo_count));
+	std::vector<cudnnConvolutionFwdAlgoPerf_t> results(requested_algo_count);
 
-#if 0
-	cudaDeviceProp prop;
-	CHECK_CUDA(cudaGetDeviceProperties(&prop, std::max(0, cfg_and_state.gpu_index)));
-	const auto compu_capability_ver = prop.major * 10 + prop.minor; // e.g., "86" for RTX30xx, or "89" for RTX40xx
-#endif
-
-	found_conv_algorithm = 0;
-	min_time = 1000000;   // 1000 sec
-
-	for (int i = 0; i < returned_algo_count; i++)
+	// Validation has its own batch-one descriptors and workspace, even during training.
+	const bool allow_precomp = net and not net->use_cuda_graph and not net->details->has_layer_streams and
+		l->dilation == 1 and not l->xnor and not l->antialiasing;
+	const auto select_forward = [&](const bool half)
 	{
-		/* Summary of a 2015 blog post on cuDNN:  https://developer.nvidia.com/blog/cudnn-v2-higher-performance-deep-learning-gpus/
-		 *
-		 * There are 4 algorithms for forward convolution:
-		 *
-		 * - IMPLICIT_GEMM
-		 * - IMPLICIT_PRECOMP_GEMM
-		 * - GEMM
-		 * - DIRECT
-		 *
-		 * IMPLICIT_GEMM supports all input sizes and requires no extra working space.  When there isn't much memory, or the
-		 * network is large, this is the algorithm to use.
-		 *
-		 * IMPLICIT_PRECOMP_GEMM is a modification of IMPLICIT_GEMM which uses a small amount of working space to achieve
-		 * higher performance than IMPLICIT_GEMM.
-		 *
-		 * GEMM is an "im2col" approach that requires significant working space but in some cases is the fastest approach.
-		 *
-		 * DIRECT is not implemented but is a placeholder for a future feature.
-		 */
-
-#if 0
-		*cfg_and_state.output
-			<< "FWD ALGO:"
-			<< " i="			<< i
-//			<< " name="			<< std::left << std::setw(22) << to_string(conv_fwd_results[i].algo)
-			<< " algo="			<< conv_fwd_results[i].algo
-			<< " status="		<< conv_fwd_results[i].status
-			<< " time="			<< conv_fwd_results[i].time
-			<< " memory="		<< size_to_IEC_string(conv_fwd_results[i].memory)
-			<< " determinism="	<< conv_fwd_results[i].determinism
-			<< " math="			<< conv_fwd_results[i].mathType
-			<< std::endl;
-#endif
-
-		if (conv_fwd_results[i].status != CUDNN_STATUS_SUCCESS)
+		const auto input = half ? l->srcTensorDesc16 : l->srcTensorDesc;
+		const auto filter = half ? l->weightDesc16 : l->weightDesc;
+		const auto output = half ? l->dstTensorDesc16 : l->dstTensorDesc;
+		const auto status = cudnnGetConvolutionForwardAlgorithm_v7(handle, input, filter, l->convDesc, output,
+			requested_algo_count, &returned_algo_count, results.data());
+		if (half and status == CUDNN_STATUS_NOT_SUPPORTED)
 		{
-			// algorithm is not supported, so skip to the next one
-			continue;
+			return CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
 		}
+		CHECK_CUDNN(status);
 
-		if (conv_fwd_results[i].algo == CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED)
+		// cuDNN lists the fastest choices first, sometimes with multiple math modes.
+		std::optional<cudnnConvolutionFwdAlgo_t> fallback;
+		for (int i = 0; i < returned_algo_count; ++i)
 		{
-			/// @todo V3 why are we skipping this algorithm?
-			continue;
-		}
-
-		if (conv_fwd_results[i].algo == CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM)
-		{
-			/* The IMPLICIT_PRECOMP_GEMM algorithm causes problems for some people.  Maybe due to low memory?
-			 *
-			 * For example, see:  https://github.com/hank-ai/darknet/pull/36
-			 *
-			 * If you get a cuDNN status of BAD_PARAM during the mAP calculations, this algorithms may need to be skipped.
-			 * For now, because we don't understand the exact cause of the error, we'll only skip it on older GPUs.
-			 *
-			 *		- major=6, minor=x, "Pascal":  GTX 10xx, Quadro Pxxxx, Tesla P4
-			 *		- major=7, minor=5, "Turing":  RTX 20xx, GTX 16xx, Quadro RTX, Tesla T4
-			 *		- major=8, minor=6, "Ampere":  RTX 30xx, A6xxx, A5xxx
-			 *		- major=8, minor=7, "Ampere":  Jetson Orin -- reported on Discord on 2024-09-09, training on an Orin device
-			 *		- major=8, minor=9, "Lovelace":  RTX 40xx
-			 *		- major=9, minor=x, "Hopper":  RTX 50xx
-			 *
-			 * If you think you've run into this error and you'd like to skip this algorithm, change the version number
-			 * we verify against on the next line from "86" to a very large value such as "999".
-			 *
-			 * ------------------------
-			 *
-			 * 2024-10-16 update:  Just ran into this error on my RTX 3090 when training YOLOv4-tiny-3L.  Network was large
-			 * (1440x800x3, subdiv=4) but only used 15 GiB out of the 24 GiB available.  For now, disabling this algo until
-			 * a proper fix can be found.
-			 *
-			 * 2024-12-02 update:  This doesn't work while training, but no reason why we cannot use it during inference.
-			 */
-			if (is_training or is_map)
+			const auto & result = results[i];
+			if (result.status != CUDNN_STATUS_SUCCESS or result.algo == CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED)
 			{
 				continue;
 			}
+
+			const bool precomp = result.algo == CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
+			size_t bytes = result.memory;
+			if (training_or_map and precomp)
+			{
+				if (not allow_precomp or result.mathType != math_type)
+				{
+					continue;
+				}
+				const auto query = cudnnGetConvolutionForwardWorkspaceSize(handle, input, filter, l->convDesc, output, result.algo, &bytes);
+				if (query == CUDNN_STATUS_NOT_SUPPORTED)
+				{
+					continue;
+				}
+				CHECK_CUDNN(query);
+				if (bytes >= total_memory / 2)
+				{
+					continue;
+				}
+			}
+
+			if (bytes >= free_memory or (cudnn_preference != cudnn_fastest and bytes > workspace_size_specify))
+			{
+				continue;
+			}
+			if (not training_or_map or precomp)
+			{
+				return result.algo;
+			}
+
+			// Keep the original fallback unless PRECOMP is first for our math mode.
+			if (not fallback)
+			{
+				fallback = result.algo;
+			}
+			if (not allow_precomp or result.mathType == math_type)
+			{
+				break;
+			}
 		}
 
-		if (conv_fwd_results[i].time >= min_time)
+		if (half)
 		{
-			// this algorithm is slower, or the same as a previous algo we already selected
-			continue;
+			return CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
 		}
-
-		if (conv_fwd_results[i].memory < free_memory &&
-			(conv_fwd_results[i].memory <= workspace_size_specify || cudnn_preference == cudnn_fastest))
+		if (not fallback)
 		{
-			found_conv_algorithm = 1;
-			l->fw_algo = conv_fwd_results[i].algo;
-
-			// use the algo with the lowest time; if there are multiple algos with the exact same time,
-			// then we end up using the first one in the list returned by cudnn
-			min_time = conv_fwd_results[i].time;
+			darknet_fatal_error(DARKNET_LOC, "cuDNN did not find a usable algorithm to use for forward convolution");
 		}
-	}
+		return *fallback;
+	};
 
-	if (!found_conv_algorithm)
+	l->fw_algo = select_forward(false);
+#ifdef CUDNN_HALF
+	if (training_or_map and allow_precomp and net->cudnn_half and (not l->train or net->loss_scale != 1) and
+		l->index != 0 and l->groups == 1 and l->c % 8 == 0 and l->n % 8 == 0 and l->size > 1)
 	{
-		darknet_fatal_error(DARKNET_LOC, "cuDNN did not find a usable algorithm to use for forward convolution");
+		l->fw_algo16 = select_forward(true);
 	}
+#endif
 
 	// Bwd-Data
 	cudnnConvolutionBwdDataAlgoPerf_t conv_bwd_data_results[100];
@@ -553,8 +520,8 @@ void cudnn_convolutional_setup(Darknet::Layer *l, int cudnn_preference, size_t w
 
 	CHECK_CUDA(cudaMemGetInfo(&free_memory, &total_memory));
 
-	found_conv_algorithm = 0;
-	min_time = 1000000;   // 1000 sec
+	int found_conv_algorithm = 0;
+	float min_time = 1000000;   // 1000 sec
 	for (int i = 0; i < returned_algo_count; i++)
 	{
 		if (conv_bwd_data_results[i].status == CUDNN_STATUS_SUCCESS &&
@@ -655,29 +622,8 @@ void cudnn_convolutional_setup(Darknet::Layer *l, int cudnn_preference, size_t w
 		&l->bf_algo));
 #endif  // CUDNN_MAJOR >= 8
 
-
-	//if (data_type == CUDNN_DATA_HALF)
-	{
-		// HALF-16 if (data_type == CUDNN_DATA_HALF)
-		// IMPLICIT_PRECOMP_GEMM can cause cuDNN BAD_PARAM during training and mAP
-		// (see the comment above the FP32 algo selector). Fallback to
-		// IMPLICIT_GEMM.
-		if (is_training or is_map)
-		{
-			l->fw_algo16 = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
-		}
-		else
-		{
-			l->fw_algo16 = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
-		}
-		l->bd_algo16 = CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
-		l->bf_algo16 = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1;
-
-		// FLOAT-32 if (data_type == CUDNN_DATA_FLOAT)
-		//l->fw_algo16 = CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED;
-		//l->bd_algo16 = CUDNN_CONVOLUTION_BWD_DATA_ALGO_WINOGRAD_NONFUSED;
-		//l->bf_algo16 = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED;
-	}
+	l->bd_algo16 = CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
+	l->bf_algo16 = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1;
 }
 
 
@@ -720,7 +666,7 @@ void free_convolutional_batchnorm(Darknet::Layer *l)
 }
 
 
-Darknet::Layer make_convolutional_layer(int batch, int steps, int h, int w, int c, int n, int groups, int size, int stride_x, int stride_y, int dilation, int padding, ACTIVATION activation, int batch_normalize, int binary, int xnor, int adam, int use_bin_output, int index, int antialiasing, Darknet::Layer *share_layer, int assisted_excitation, int deform, int train)
+Darknet::Layer make_convolutional_layer(int batch, int steps, int h, int w, int c, int n, int groups, int size, int stride_x, int stride_y, int dilation, int padding, ACTIVATION activation, int batch_normalize, int binary, int xnor, int adam, int use_bin_output, int index, int antialiasing, Darknet::Layer *share_layer, int assisted_excitation, int deform, int train, const Darknet::Network * net)
 {
 	TAT(TATPARMS);
 
@@ -1042,7 +988,7 @@ Darknet::Layer make_convolutional_layer(int batch, int steps, int h, int w, int 
 		}
 #ifdef CUDNN
 		create_convolutional_cudnn_tensors(&l);
-		cudnn_convolutional_setup(&l, cudnn_fastest, 0);
+		cudnn_convolutional_setup(&l, cudnn_fastest, 0, net);
 #endif  // CUDNN
 	}
 #endif  // DARKNET_GPU
@@ -1153,7 +1099,7 @@ void test_convolutional_layer()
 	forward_convolutional_layer(l, state);
 }
 
-void resize_convolutional_layer(Darknet::Layer *l, int w, int h)
+void resize_convolutional_layer(Darknet::Layer *l, int w, int h, const Darknet::Network * net)
 {
 	TAT(TATPARMS);
 
@@ -1240,7 +1186,7 @@ void resize_convolutional_layer(Darknet::Layer *l, int w, int h)
 		}
 	}
 #ifdef CUDNN
-	cudnn_convolutional_setup(l, cudnn_fastest, 0);
+	cudnn_convolutional_setup(l, cudnn_fastest, 0, net);
 #endif
 #endif
 	l->workspace_size = get_convolutional_workspace_size(*l);
@@ -1253,23 +1199,10 @@ void resize_convolutional_layer(Darknet::Layer *l, int w, int h)
 	if (l->workspace_size > free_byte || l->workspace_size >= total_byte / 2)
 	{
 		*cfg_and_state.output << " used slow CUDNN algo without Workspace! Need memory: " << l->workspace_size << ", available: " << ((free_byte < total_byte/2) ? free_byte : total_byte/2) << std::endl;
-		cudnn_convolutional_setup(l, cudnn_smallest, 0);
+		cudnn_convolutional_setup(l, cudnn_smallest, 0, net);
 		l->workspace_size = get_convolutional_workspace_size(*l);
 	}
 #endif
-}
-
-void set_specified_workspace_limit(Darknet::Layer * l, size_t workspace_size_limit)
-{
-	TAT(TATPARMS);
-
-#ifdef CUDNN
-	size_t free_byte;
-	size_t total_byte;
-	CHECK_CUDA(cudaMemGetInfo(&free_byte, &total_byte));
-	cudnn_convolutional_setup(l, cudnn_specify, workspace_size_limit);
-	l->workspace_size = get_convolutional_workspace_size(*l);
-#endif  // CUDNN
 }
 
 void add_bias(float *output, float *biases, int batch, int n, int size)
