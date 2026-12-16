@@ -246,6 +246,7 @@ namespace
 	/* PREDICT PREDICT PREDICT PREDICT PREDICT */
 	/* *************************************** */
 
+	/// Get Darknet predictions for each image.  @note This is called on a secondary thread!
 	void detector_map_prediction_thread(SharedInfo & shared_info)
 	{
 		TAT(TATPARMS);
@@ -374,6 +375,7 @@ namespace
 	/* ANALYSIS ANALYSIS ANALYSIS ANALYSIS ANALYSIS */
 	/* ******************************************** */
 
+	/// Run mAP calculations for each image.  Ground truth annotations are also loaded here to reduce the tasks done by the image loading thread.  @note This is called on a secondary thread!
 	void detector_map_calculations_thread(SharedInfo & shared_info)
 	{
 		TAT(TATPARMS);
