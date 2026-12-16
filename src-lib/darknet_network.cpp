@@ -2015,7 +2015,7 @@ void copy_weights_net(const Darknet::Network & net_train, Darknet::Network * net
 			net_map->layers[k].input_layer = net_train.layers[k].input_layer;
 			copy_cudnn_descriptors(tmp_input_layer, net_map->layers[k].input_layer);
 		}
-		net_map->layers[k].batch = 1;
+		net_map->layers[k].batch = net_map->batch; // keep net_map's own validation batch size (e.g. 4)
 		net_map->layers[k].steps = 1;
 		net_map->layers[k].train = 0;
 	}

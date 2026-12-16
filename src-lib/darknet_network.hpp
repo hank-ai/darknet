@@ -431,6 +431,8 @@ void reject_similar_weights(Darknet::Network & net, float sim_threshold);
 float *network_predict(Darknet::Network & net, float *input);
 det_num_pair* network_predict_batch(Darknet::Network *net, Darknet::Image im, int batch_size, int w, int h, float thresh, float hier, int *map, int relative, int letter);
 void free_batch_detections(det_num_pair *det_num_pairs, int n);
+Darknet::Detection * make_network_boxes_batch(Darknet::Network * net, float thresh, int * num, int batch);
+void fill_network_boxes_batch(Darknet::Network * net, int w, int h, float thresh, float hier, int * map, int relative, Darknet::Detection * dets, int letter, int batch);
 
 
 /** @b ChatGPT:  The function @p fuse_conv_batchnorm() in the Darknet/YOLO codebase is responsible for fusing the
