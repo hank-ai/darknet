@@ -658,7 +658,7 @@ void set_batch_network(Darknet::Network * net, int b)
 #ifdef CUDNN
 		if(net->layers[i].type == Darknet::ELayerType::CONVOLUTIONAL)
 		{
-			cudnn_convolutional_setup(net->layers + i, cudnn_fastest, 0);
+			cudnn_convolutional_setup(net->layers + i, cudnn_fastest, 0, net);
 		}
 		else if (net->layers[i].type == Darknet::ELayerType::MAXPOOL)
 		{
@@ -724,7 +724,7 @@ int resize_network(Darknet::Network * net, int w, int h)
 
 		switch (l.type)
 		{
-			case Darknet::ELayerType::CONVOLUTIONAL:	resize_convolutional_layer(&l, w, h);		break;
+			case Darknet::ELayerType::CONVOLUTIONAL:	resize_convolutional_layer(&l, w, h, net);	break;
 			case Darknet::ELayerType::CRNN:				resize_crnn_layer(&l, w, h);				break;
 			case Darknet::ELayerType::MAXPOOL:			resize_maxpool_layer(&l, w, h);				break;
 			case Darknet::ELayerType::LOCAL_AVGPOOL:	resize_maxpool_layer(&l, w, h);				break;
@@ -1941,6 +1941,25 @@ void copy_cudnn_descriptors(const Darknet::Layer & src, Darknet::Layer *dst)
 void copy_weights_net(const Darknet::Network & net_train, Darknet::Network * net_map)
 {
 	TAT(TATPARMS);
+
+#if defined(CUDNN) && defined(CUDNN_HALF)
+	// Training packs weights before the optimizer updates the FP32 master.
+	// Finish the refresh before the validation worker reads the borrowed filters.
+	if (net_map->cudnn_half and net_train.gpu_index >= 0)
+	{
+		cuda_set_device(net_train.gpu_index);
+		CHECK_CUDA(cudaDeviceSynchronize());
+		for (int i = 0; i < net_train.n; ++i)
+		{
+			const auto & l = net_train.layers[i];
+			if (l.type == Darknet::ELayerType::CONVOLUTIONAL and not l.share_layer and l.weights_gpu16)
+			{
+				cuda_convert_f32_to_f16(l.weights_gpu, l.nweights, l.weights_gpu16);
+			}
+		}
+		CHECK_CUDA(cudaStreamSynchronize(get_cuda_stream()));
+	}
+#endif
 
 	for (int k = 0; k < net_train.n; ++k)
 	{

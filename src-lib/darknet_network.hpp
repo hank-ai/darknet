@@ -187,6 +187,12 @@ namespace Darknet
 			 * @since 2026-10-14
 			 */
 			TrainingState * training_state;
+
+			/** @see https://codeberg.org/CCodeRun/darknet/pulls/37
+			 *
+			 * @since 2026-12-15
+			 */
+			bool has_layer_streams = false;
 #endif
 	};
 

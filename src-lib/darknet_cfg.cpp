@@ -780,16 +780,22 @@ Darknet::Network & Darknet::CfgFile::create_network(int batch, int time_steps)
 
 	network_section.find_unused_lines();
 
-	// find the last section in which "stopbackward" appears
-	if (parms.train == 1)
+	// Find the last "stopbackward" section and any configured GPU layer streams before constructing layers.
+	for (size_t idx = 0; idx < sections.size(); idx ++)
 	{
-		for (size_t idx = 0; idx < sections.size(); idx ++)
+		auto & section = sections.at(idx);
+		if (parms.train == 1 && section.find_int("stopbackward", 0))
 		{
-			if (sections.at(idx).find_int("stopbackward", 0))
-			{
-				parms.last_stop_backward = idx;
-			}
+			parms.last_stop_backward = idx;
 		}
+#ifdef DARKNET_GPU
+		if (not net.details->has_layer_streams and
+			(section.type == ELayerType::CONVOLUTIONAL or section.type == ELayerType::ROUTE) and
+			section.find_int("stream", -1) >= 0)
+		{
+			net.details->has_layer_streams = true;
+		}
+#endif
 	}
 
 	const auto original_parms_train = parms.train;
@@ -983,11 +989,6 @@ Darknet::Network & Darknet::CfgFile::create_network(int batch, int time_steps)
 				{
 					cuda_free(l.delta_gpu);
 				}
-			}
-
-			if (l.type == Darknet::ELayerType::CONVOLUTIONAL)
-			{
-				set_specified_workspace_limit(&l, net.workspace_size_limit);   // workspace size limit 1 GB
 			}
 		}
 #endif // DARKNET_GPU
@@ -1489,7 +1490,7 @@ Darknet::Layer Darknet::CfgFile::parse_convolutional_section(const size_t sectio
 		darknet_fatal_error(DARKNET_LOC, "[convolutional] layer sway, rotate, or stretch must only be used with size >= 3");
 	}
 
-	Darknet::Layer l = make_convolutional_layer(batch, 1, h, w, c, n, groups, size, stride_x, stride_y, dilation, padding, activation, batch_normalize, binary, xnor, net.adam, use_bin_output, parms.index, antialiasing, share_layer, assisted_excitation, deform, parms.train);
+	Darknet::Layer l = make_convolutional_layer(batch, 1, h, w, c, n, groups, size, stride_x, stride_y, dilation, padding, activation, batch_normalize, binary, xnor, net.adam, use_bin_output, parms.index, antialiasing, share_layer, assisted_excitation, deform, parms.train, &net);
 
 	l.flipped = s.find_int("flipped", 0);
 	l.dot = s.find_float("dot", 0);
